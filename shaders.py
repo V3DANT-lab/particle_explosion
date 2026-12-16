@@ -56,19 +56,27 @@ uniform float u_brightness;
 uniform float u_time;
 
 void main() {
-    // Dark blueish gradient: lighter at top, darker at bottom.
-    float top = mix(0.10, 0.02, v_uv.y);
-    vec3 base = vec3(0.04, 0.05, 0.08) + vec3(top * 0.6, top * 0.7, top);
-
-    // Vignette: darken corners
+    // Aspect-corrected distance from centre so the glow is circular, not an
+    // ellipse, on a widescreen window.
     vec2 c = v_uv - 0.5;
-    float vig = 1.0 - smoothstep(0.35, 0.75, length(c) * 1.2);
-    base *= mix(0.55, 1.0, vig);
+    c.x *= 1.78;
+    float r = length(c);
 
-    // Subtle pulsing in the center (where the ball lives)
-    float pulse = 0.5 + 0.5 * sin(u_time * 0.6);
-    base += vec3(0.06, 0.04, 0.02) * pulse
-          * (1.0 - smoothstep(0.0, 0.4, length(c)));
+    // Essentially pure black. The scene must read as a void with the embers
+    // floating in it - anything brighter immediately washes out the glow.
+    vec3 base = vec3(0.004, 0.006, 0.013);
+
+    // A faint deep-blue aura sitting behind the ball, so the cloud has
+    // something to glow into instead of flat black.
+    float aura = exp(-r * 3.4);
+    base += vec3(0.010, 0.045, 0.115) * aura * 0.60;
+
+    // Slow cyan "breathing" pulse, very subtle, centred on the ball.
+    float pulse = 0.5 + 0.5 * sin(u_time * 0.55);
+    base += vec3(0.0, 0.085, 0.150) * pulse * exp(-r * 5.0) * 0.30;
+
+    // Hard vignette so the corners fall all the way to black.
+    base *= 1.0 - smoothstep(0.30, 0.95, r);
 
     gl_FragColor = vec4(base * u_brightness, 1.0);
 }
@@ -151,10 +159,14 @@ void main() {
     // Slightly boost saturation so the small image reads better.
     float lum = dot(c, vec3(0.299, 0.587, 0.114));
     c = mix(vec3(lum), c, 1.18);
-    // Inner vignette so the PIP looks framed.
+    // Gentle cool grade so the inset belongs to the same scene as the
+    // embers. Kept light - it must not obscure the cyan hand overlay, and it
+    // must not darken the inset, which is already a dim webcam feed.
+    c = mix(c, vec3(lum) * vec3(0.82, 0.96, 1.18), 0.28);
+    // Soft inner vignette so the PIP reads as a framed monitor.
     vec2 d = v_texcoord - 0.5;
-    float vig = 1.0 - smoothstep(0.30, 0.65, length(d) * 1.3);
-    c *= mix(0.85, 1.0, vig);
+    float vig = 1.0 - smoothstep(0.30, 0.68, length(d) * 1.3);
+    c *= mix(0.84, 1.0, vig);
     gl_FragColor = vec4(c, u_alpha);
 }
 """
@@ -278,13 +290,18 @@ void main() {
 
     float life = clamp(v_life, 0.0, 1.0);
 
+    // Cool-white specular + cyan hot core. These are deliberately kept
+    // *blue-tinted* rather than white: with additive glow on top, a neutral
+    // highlight is what made the embers read as grey-white dust instead of
+    // blue neon. Saturating the highlight keeps them blue even when they are
+    // at full brightness.
     vec3 base = v_color * (0.30 + 0.95 * facing);
     vec3 col  = base * (0.22 + 0.90 * ndl)
-              + vec3(1.0, 0.93, 0.82) * spec * 0.85
-              + v_color * fres * 0.65;
+              + vec3(0.50, 0.78, 1.0) * spec * 0.80
+              + v_color * fres * 0.85;
 
-    // Hot core tint right in the middle.
-    col += vec3(1.0, 0.85, 0.55) * pow(facing, 8.0) * 0.35;
+    // White-hot centre, fading through cyan - same trick as the specular.
+    col += vec3(0.45, 0.85, 1.0) * pow(facing, 8.0) * 0.40;
 
     float a = life * u_alpha_scale * edge;
     if (a < 0.004) discard;
@@ -368,7 +385,8 @@ void main() {
     float a = (halo * 0.55 + bloom * 0.5) * life * u_glow_strength;
     if (a < 0.003) discard;
 
-    vec3 col = v_color + vec3(0.35, 0.18, 0.05) * bloom;
+    // Blue-shifted bloom so the halo bleeds cool light into the black.
+    vec3 col = v_color + vec3(0.04, 0.26, 0.50) * bloom;
     gl_FragColor = vec4(col * a, a);
 }
 """

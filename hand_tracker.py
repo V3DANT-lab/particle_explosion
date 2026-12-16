@@ -7,6 +7,10 @@ camera frame, a structured HandState:
   * landmarks      : (21, 2) normalized image-space coords (x, y in [0, 1])
   * palm           : (2,) normalized image-space coords of the palm centroid
   * gesture        : one of "none", "fist", "open"
+  * openness       : CONTINUOUS 0..1 - 1.0 is a flat, fully spread palm,
+                     0.0 is a closed fist. A half-closed hand lands near 0.5.
+                     This is what the particle field follows, so the embers
+                     tighten / spread in step with your fingers.
   * fist_progress  : 0..1 (how long the fist has been held - used to show a
                      charging indicator before the explosion arms)
   * hand_present   : bool
@@ -26,6 +30,20 @@ Gesture heuristics
 Because we compare ratios rather than absolute pixel distances, the
 heuristic is robust across hands of different sizes and distances.
 
+Continuous openness
+-------------------
+The coarse ``gesture`` label is only good for *discrete* decisions (blow up
+/ stop). For the particle field we need the *continuous* value, so the same
+tip-to-MCP ratio is also mapped onto 0..1:
+
+    openness = clamp((ratio - FIST_RATIO) / (OPEN_RATIO - FIST_RATIO), 0, 1)
+
+A fully closed fist measures roughly 0.6-0.9, a flat palm roughly 1.7-2.1, so
+the two constants below bracket the useful range with a little head-room on
+each side. The result is run through a frame-rate independent exponential
+smoother, which is what makes the embers track your fingers smoothly instead
+of snapping between poses.
+
 MediaPipe 1.x note
 -----------------
 MediaPipe 1.0 removed the legacy ``mp.solutions.*`` API, so this module
@@ -38,6 +56,7 @@ rather than crashing at start-up.
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -83,6 +102,20 @@ MODEL_ENV_VAR = "HAND_LANDMARKER_MODEL"
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/"
              "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task")
 
+# ---------------------------------------------------------------------------
+# Continuous openness calibration
+# ---------------------------------------------------------------------------
+# The tip-distance / MCP-distance ratio measured for a fully closed fist and
+# for a flat, fully spread palm. Anything at or below FIST_RATIO reads as
+# "shut", anything at or above OPEN_RATIO reads as "fully spread", and the
+# span in between is the smooth travel the particle field follows.
+OPENNESS_FIST_RATIO = 0.90
+OPENNESS_OPEN_RATIO = 1.70
+
+# Time constant of the exponential smoother, in seconds. Small enough to feel
+# immediate, large enough to swallow MediaPipe's per-frame landmark jitter.
+OPENNESS_SMOOTH_TAU = 0.075
+
 
 def model_path() -> Path:
     """Resolve the hand_landmarker.task model path."""
@@ -98,6 +131,7 @@ class HandState:
     landmarks: Optional[np.ndarray] = None     # (21, 2) normalized
     palm: Optional[np.ndarray] = None          # (2,) normalized
     gesture: str = "none"                       # "none" | "fist" | "open"
+    openness: float = 1.0                       # 0 = fist .. 1 = flat palm
     fist_progress: float = 0.0                  # 0..1, how charged the fist is
     hand_present: bool = False
 
@@ -170,6 +204,10 @@ class HandTracker:
         self._last_ts_ms: int = -1
         self._last_gesture: str = "none"
         self._fist_start_time: Optional[float] = None
+        # Smoothed continuous openness (0..1). Seeded "open" so the very
+        # first frame of a detection does not have to ease in from 0.
+        self._openness = 1.0
+        self._last_process_time: Optional[float] = None
 
     # ------------------------------------------------------------------ public
     def process(self, frame_bgr: np.ndarray) -> HandState:
@@ -201,7 +239,7 @@ class HandTracker:
             arr[:, 0] = 1.0 - arr[:, 0]
 
             palm = self._palm_center(arr)
-            gesture = self._classify_gesture(arr, palm)
+            ratio, gesture = self._classify_gesture(arr, palm)
 
             # A gesture must persist before we accept the change, otherwise
             # we hold the previous one to avoid flicker.
@@ -221,9 +259,13 @@ class HandTracker:
                 self._fist_start_time = None
                 fist_progress = 0.0
 
+            # Continuous openness, mapped from the raw ratio and smoothed.
+            openness = self._smooth_openness(openness_from_ratio(ratio), now)
+
             state.landmarks = arr
             state.palm = palm
             state.gesture = gesture
+            state.openness = openness
             state.fist_progress = fist_progress
             state.hand_present = True
         else:
@@ -233,8 +275,25 @@ class HandTracker:
             state.gesture = "none"
             state.fist_progress = 0.0
             state.hand_present = False
+            # Ease openness back to "fully open" rather than freezing it, so
+            # the field relaxes instead of hanging at a stale value.
+            state.openness = self._smooth_openness(1.0, time.monotonic())
 
         return state
+
+    def _smooth_openness(self, target: float, now: float) -> float:
+        """Exponential smoother for openness, independent of frame rate."""
+        target = float(np.clip(target, 0.0, 1.0))
+        if self._last_process_time is None:
+            self._last_process_time = now
+            self._openness = target
+            return self._openness
+        dt = max(0.0, now - self._last_process_time)
+        self._last_process_time = now
+        # alpha = 1 - e^(-dt / tau)
+        alpha = 1.0 - math.exp(-dt / OPENNESS_SMOOTH_TAU)
+        self._openness += (target - self._openness) * alpha
+        return self._openness
 
     def close(self) -> None:
         if self._landmarker is not None:
@@ -254,8 +313,14 @@ class HandTracker:
 
     @staticmethod
     def _classify_gesture(landmarks: np.ndarray,
-                          palm: np.ndarray) -> str:
-        """Return 'fist', 'open', or 'indeterminate'."""
+                          palm: np.ndarray) -> Tuple[float, str]:
+        """Return (tip/mcp ratio, 'fist' | 'open' | 'indeterminate').
+
+        The ratio is the *continuous* openness signal and is always returned,
+        even when the coarse label is indeterminate - a hand that is halfway
+        shut has a perfectly meaningful ratio and that is what drives the
+        particle field.
+        """
         # Distance from each fingertip to palm center
         tip_dists = np.linalg.norm(landmarks[list(FINGERTIPS)] - palm, axis=1)
         # Distance from each MCP joint to palm center (per-hand scale ref)
@@ -263,7 +328,7 @@ class HandTracker:
 
         ref = float(np.mean(mcp_dists))
         if ref < 1e-4:
-            return "indeterminate"
+            return 1.0, "indeterminate"
 
         avg_tip = float(np.mean(tip_dists))
         ratio = avg_tip / ref
@@ -279,7 +344,13 @@ class HandTracker:
         extended_count = sum(finger_extended)
 
         if ratio < 1.1 and extended_count <= 1:
-            return "fist"
+            return ratio, "fist"
         if ratio > 1.55 and extended_count >= 4:
-            return "open"
-        return "indeterminate"
+            return ratio, "open"
+        return ratio, "indeterminate"
+
+
+def openness_from_ratio(ratio: float) -> float:
+    """Map a raw tip/MCP ratio onto a continuous 0..1 openness value."""
+    span = OPENNESS_OPEN_RATIO - OPENNESS_FIST_RATIO
+    return float(np.clip((ratio - OPENNESS_FIST_RATIO) / span, 0.0, 1.0))

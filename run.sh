@@ -9,7 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VENV_DIR=".venv"
+VENV_DIR="venv"
 if [[ ! -d "$VENV_DIR" ]]; then
     echo "[run] venv not found. Run ./setup.sh first." >&2
     exit 1

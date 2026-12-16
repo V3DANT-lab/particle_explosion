@@ -557,8 +557,11 @@ class Renderer:
         glUseProgram(self.prog_floor)
         glUniformMatrix4fv(self._u_fl_mvp, 1, True, mvp)
         glUniform1f(self._u_fl_y, float(FLOOR_Y))
-        glUniform3f(self._u_fl_color, 0.30, 0.42, 0.62)
-        glUniform1f(self._u_fl_fade, 1.0)
+        # Dim cyan grid. Kept low-contrast: on a black background this is the
+        # main depth cue, but it must stay a hint, not a wireframe that
+        # competes with the embers.
+        glUniform3f(self._u_fl_color, 0.05, 0.20, 0.42)
+        glUniform1f(self._u_fl_fade, 0.55)
 
         self._bind_vao()
         glBindBuffer(GL_ARRAY_BUFFER, self._floor_vbo)
@@ -645,7 +648,10 @@ class Renderer:
         glUniform1f(self._u_pg_scale, point_scale)
         glUniform1f(self._u_pg_time, particle_system.time)
         glUniform1f(self._u_pg_grow, 2.4)
-        glUniform1f(self._u_pg_str, 0.55)
+        # Lowered from 0.55. Where many embers overlap the additive pass
+        # saturates the framebuffer, and a high strength pushed them to flat
+        # white; this keeps the blue readable right through the dense core.
+        glUniform1f(self._u_pg_str, 0.42)
 
         self._bind_particle_attribs()
         glDrawArrays(GL_POINTS, 0, NUM_PARTICLES)
@@ -823,11 +829,11 @@ class Renderer:
     def _draw_hand_overlay(self, hand_state, pip_rect) -> None:
         """Draw the hand skeleton and landmarks over the camera inset.
 
-        * 21 green landmark dots connected by bright green bones (with a
-          dark underlay so the green reads on any background)
-        * 1 red palm-centroid dot inside a red ring
-        * a yellow box around the hand extent while the palm reads as
-          "open" - i.e. while it is the trigger for the explosion
+        * 21 cyan landmark dots connected by bright cyan bones (with a dark
+          underlay so they read on any background)
+        * 1 blue palm-centroid dot inside a cyan ring
+        * a cyan box around the hand extent while the palm reads as "open"
+          - i.e. while it is the trigger for the explosion
 
         The landmarks are in normalized [0, 1] image space; the dots are
         mapped into the PIP by the OVERLAY vertex shader (offset + scale)
@@ -847,23 +853,23 @@ class Renderer:
         # ---- bones: draw them as thick quads, not GL_LINES ----
         segments = [(to_px(lm[a]), to_px(lm[b]))
                     for a, b in HAND_CONNECTIONS]
-        # Dark underlay first so the green reads on any background.
+        # Dark underlay first so the cyan reads on any background.
         self._draw_solid_bones(segments, thickness=5.0,
-                               color=(0.02, 0.10, 0.02), alpha=0.55)
+                               color=(0.01, 0.05, 0.10), alpha=0.55)
         self._draw_solid_bones(segments, thickness=2.4,
-                               color=(0.25, 1.0, 0.35), alpha=0.95)
+                               color=(0.25, 0.80, 1.0), alpha=0.95)
 
-        # ---- dots: 21 green landmarks + 1 red palm centroid ----
+        # ---- dots: 21 cyan landmarks + 1 bright blue palm centroid ----
         verts = []
         for p in lm:
-            verts.append([p[0], p[1], 0.10, 1.0, 0.25, 1.0])
-        verts.append([palm[0, 0], palm[0, 1], 1.0, 0.15, 0.15, 1.0])
+            verts.append([p[0], p[1], 0.20, 0.90, 1.0, 1.0])
+        verts.append([palm[0, 0], palm[0, 1], 0.45, 0.70, 1.0, 1.0])
 
         # Point sizes: fingertips a touch larger so the hand reads clearly.
         size = np.full((len(verts), 1), 9.0, dtype=np.float32)
         for tip in (4, 8, 12, 16, 20):
             size[tip] = 12.0
-        size[-1, 0] = 18.0                     # the red palm dot
+        size[-1, 0] = 18.0                     # the blue palm dot
         data = np.hstack([np.array(verts, dtype=np.float32), size])
 
         glUseProgram(self.prog_overlay)
@@ -890,7 +896,7 @@ class Renderer:
         glDisableVertexAttribArray(1)
         glDisableVertexAttribArray(2)
 
-        # ---- red ring around the palm centroid + "open palm" box ----
+        # ---- cyan ring around the palm centroid + "open palm" box ----
         # Ring radius follows the hand's own size so it hugs the palm
         # whether you hold your hand far from the camera or close to it.
         xs_px = [float(p[0]) * pip_w for p in lm]
@@ -907,7 +913,7 @@ class Renderer:
             ring.append(((cx + ring_r * np.cos(a0), cy + ring_r * np.sin(a0)),
                          (cx + ring_r * np.cos(a1), cy + ring_r * np.sin(a1))))
         self._draw_solid_bones(ring, thickness=3.0,
-                               color=(1.0, 0.2, 0.2), alpha=0.95)
+                               color=(0.35, 0.85, 1.0), alpha=0.95)
 
         if hand_state.gesture == "open":
             # Highlight the hand extent: this box is what makes an open
@@ -920,17 +926,17 @@ class Renderer:
             y0 = pip_y + max(0.0, min(ys) - pad_y) * pip_h
             y1 = pip_y + min(1.0, max(ys) + pad_y) * pip_h
             self._draw_solid_quads([
-                (x0 - 3, y0 - 3, x1 - x0 + 6, 3, (1.0, 0.85, 0.2)),
-                (x0 - 3, y1,     x1 - x0 + 6, 3, (1.0, 0.85, 0.2)),
-                (x0 - 3, y0 - 3, 3, y1 - y0 + 6, (1.0, 0.85, 0.2)),
-                (x1,     y0 - 3, 3, y1 - y0 + 6, (1.0, 0.85, 0.2)),
+                (x0 - 3, y0 - 3, x1 - x0 + 6, 3, (0.25, 0.75, 1.0)),
+                (x0 - 3, y1,     x1 - x0 + 6, 3, (0.25, 0.75, 1.0)),
+                (x0 - 3, y0 - 3, 3, y1 - y0 + 6, (0.25, 0.75, 1.0)),
+                (x1,     y0 - 3, 3, y1 - y0 + 6, (0.25, 0.75, 1.0)),
             ], alpha=0.95)
 
     def _draw_shockwave(self, sw: dict) -> None:
         cx, cy = sw["center"]
         radius = sw["radius"]
         alpha = sw["alpha"]
-        color = sw.get("color", (1.0, 0.6, 0.2))
+        color = sw.get("color", (0.25, 0.72, 1.0))
 
         theta = np.linspace(0, 2 * np.pi,
                             self.SHOCKWAVE_SEGMENTS, endpoint=False)

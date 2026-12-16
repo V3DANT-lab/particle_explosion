@@ -3,19 +3,19 @@
 # fetch the MediaPipe hand-tracking model for the particle explosion demo.
 #
 # Usage:
-#   ./setup.sh            # create .venv, install deps, fetch the model
-#   ./setup.sh --force    # delete .venv first, then recreate
+#   ./setup.sh            # create venv, install deps, fetch the model
+#   ./setup.sh --force    # delete venv first, then recreate
 #
 # After running this, run the demo with:
 #   ./run.sh
 #
 # Or directly:
-#   .venv/bin/python main.py
+#   $VENV_DIR/bin/python main.py
 
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VENV_DIR=".venv"
+VENV_DIR="venv"
 PYTHON="${PYTHON:-python3}"
 MODEL_DIR="models"
 MODEL_FILE="$MODEL_DIR/hand_landmarker.task"
@@ -67,5 +67,5 @@ echo "[setup] done. Now run:"
 echo "    ./run.sh"
 echo
 echo "Or activate the venv first:"
-echo "    source .venv/bin/activate"
+echo "    source venv/bin/activate"
 echo "    python main.py"

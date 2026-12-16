@@ -1,0 +1,21 @@
+# Python virtual environment (created by setup.sh)
+venv/
+.venv/
+
+# Python bytecode cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Screenshots saved by the app
+screenshots/
+
+# Reference renders produced by tools/shoot.py
+shots/
+
+# MediaPipe hand-tracking model (downloaded by setup.sh)
+models/
+
+# OS junk
+.DS_Store
+Thumbs.db

@@ -4,21 +4,28 @@ Particle Explosion Ball - main entry point.
 What it does
 ------------
 1. Opens the webcam.
-2. Runs MediaPipe hand tracking and draws 21 green landmark dots plus a
-   red palm-center dot ON TOP OF THE CAMERA PIP (bottom-right).
-3. Renders glowing ember particles arranged as a 3D ball using PyOpenGL.
+2. Runs MediaPipe hand tracking and draws 21 cyan landmark dots plus a blue
+   palm-center dot ON TOP OF THE CAMERA PIP (bottom-right).
+3. Renders glowing blue particles arranged as a 3D ball using PyOpenGL.
    Each particle is shaded as a real lit sphere (normal reconstructed from
-   gl_PointCoord, Lambert + Blinn-Phong + Fresnel) with depth testing so
+   the sprite disc, Lambert + Blinn-Phong + Fresnel) with depth testing so
    the ball genuinely occludes itself, and a second additive pass adds the
-   glow halo. A faint reference floor grid anchors the scene in space.
+   glow halo. A faint cyan reference floor grid anchors the scene in space
+   against a black background.
 4. The webcam is drawn as a small picture-in-picture in the bottom-right
-   corner (NOT as the full background). The 21 green landmark dots and
-   the red palm dot are drawn on top of that inset.
-5. Watches your gesture: **open your palm and the ball detonates
-   immediately** - there is no charging step. The embers burst apart and
-   hang in the air (no gravity, no floor), held apart only by air drag
-   until they cool and fade. Close your hand into a fist (or move it out
-   of frame) to rebuild the ball and go again.
+   corner (NOT as the full background). The landmark dots and the palm dot
+   are drawn on top of that inset.
+5. **The particles are hand-synced.** Open your palm and the ball
+   detonates. Then close your fingers and the exploded embers stream back
+   in and gather into a ball that is *continuously* the size of your hand:
+
+       flat palm   -> wide ball        half-closed -> half-size ball
+       fist        -> tight, dense core
+
+   The response is driven by a continuous 0..1 "openness" value derived
+   from the fingertip-to-palm distance ratio, not by the coarse fist/open
+   gesture label, so every intermediate pose is honoured. The cloud always
+   gathers toward wherever your palm currently is, even mid-explosion.
 
 Controls
 --------
@@ -60,12 +67,15 @@ class GameState:
     States:
       IDLE      - the ball is intact and follows your hand. An OPEN PALM
                   detonates it immediately (no charging step).
-      EXPLODED  - embers burst apart and hang in the air. Ignores further
-                  gestures until you re-arm.
-      COOLING   - the embers have faded out; still waiting for a re-arm.
+      EXPLODED  - embers burst apart, but they stay under tension toward a
+                  home position. Closing your hand gathers them back in.
+      COOLING   - the hand has been left open and the embers have faded out;
+                  still waiting for a re-arm.
 
-    Re-arming: close your hand into a fist (held for a moment) or move the
-    hand out of frame, and the ball is rebuilt.
+    Re-arming: once the cloud has finished gathering itself the state
+    returns to IDLE automatically - there is no gesture to perform. A fully
+    closed fist is only a fallback, used when the embers have already cooled
+    away and there is nothing left to animate.
     """
 
     IDLE      = "IDLE"
@@ -188,6 +198,13 @@ class ParticleExplosionApp:
     # How long after losing your hand the ball still re-arms itself.
     HAND_LOSS_GRACE     = 0.6
 
+    # The palm must be genuinely spread to detonate, not merely classified
+    # "open" by the gesture filter. The cloud can finish gathering at
+    # openness ~0.4, and the coarse gesture label lags behind the continuous
+    # value - so without this floor the ball could re-arm and instantly blow
+    # itself apart again on the very next frame.
+    EXPLODE_OPENNESS    = 0.72
+
     def __init__(self, args: argparse.Namespace) -> None:
         self.width = args.width
         self.height = args.height
@@ -256,6 +273,7 @@ class ParticleExplosionApp:
         self._auto_timer = 0.0
         self._last_hand_seen = -1e9
         self._last_palm_world = np.array([0.0, 0.4, 0.0], dtype=np.float32)
+        self._drift_openness_value = 0.0
 
         # Optional: a tiny font for the HUD
         self.font = pygame.font.SysFont("DejaVu Sans, Arial", 16)
@@ -334,18 +352,37 @@ class ParticleExplosionApp:
         if self.state == GameState.EXPLODED and self.particles.is_settled:
             self.state = GameState.COOLING
 
-        # 3. Update particles. The ball follows the hand while it is armed
-        # or idle, but never mid-explosion.
+        # 3. Update particles. The ball always tracks the hand - including
+        #    mid-explosion, so the embers gather toward wherever your palm
+        #    is right now rather than toward a stale centre.
+        #
+        #    `openness` (0 = fist .. 1 = flat palm) is handed straight to
+        #    the simulation. It drives both the ball's radius and how hard
+        #    the embers are pulled back together, which is what keeps the
+        #    cloud in sync with your fingers instead of only reacting to a
+        #    fully closed fist.
         target_center = None
+        openness = 1.0
         if hand_state.hand_present and hand_state.palm is not None:
             target_center = self._hand_to_world(hand_state.palm)
+            openness = float(hand_state.openness)
             # Remember it so a re-arm rebuilds the ball where your hand is.
             self._last_palm_world = target_center
+            self._reset_drift_openness()
+        elif self.state in (GameState.EXPLODED, GameState.COOLING):
+            # Hand lost: let the cloud settle rather than freezing mid-flight.
+            openness = self._drift_openness(dt)
 
-        if self.state in (GameState.EXPLODED, GameState.COOLING):
-            target_center = None
+        self.particles.update(dt, target_center=target_center,
+                              openness=openness)
 
-        self.particles.update(dt, target_center=target_center)
+        # The cloud finished gathering itself - hand control back to IDLE so
+        # opening your palm can detonate again.
+        if self.particles.reassembled and self.state in (
+                GameState.EXPLODED, GameState.COOLING):
+            self.state = GameState.IDLE
+            self.flash_alpha = 0.0
+            self.shockwave = None
 
         # 4. Update flash + shockwave
         if self.flash_alpha > 0.0:
@@ -372,6 +409,20 @@ class ParticleExplosionApp:
     def _hand_seen_recently(self) -> bool:
         """True if a hand was detected within HAND_LOSS_GRACE seconds."""
         return (time.monotonic() - self._last_hand_seen) < self.HAND_LOSS_GRACE
+
+    def _drift_openness(self, dt: float) -> float:
+        """Fallback openness when no hand is visible.
+
+        Eases toward fully open, i.e. no gathering force, so an explosion
+        that lost tracking simply plays out instead of the cloud snapping
+        shut at a hand nobody can see.
+        """
+        self._drift_openness_value = min(
+            1.0, self._drift_openness_value + dt / 0.5)
+        return self._drift_openness_value
+
+    def _reset_drift_openness(self) -> None:
+        self._drift_openness_value = 0.0
 
     @staticmethod
     def _hand_to_world(palm) -> np.ndarray:
@@ -416,20 +467,22 @@ class ParticleExplosionApp:
                 self.reset_ball()
             return
 
-        # A closed fist (held long enough to be unambiguous) rebuilds the
-        # ball. Requiring the full fist hold prevents the classifier
-        # flickering between "fist" and "open" from machine-gunning
-        # explosions.
+        # A closed fist (held long enough to be unambiguous) used to reset the
+        # ball outright. It must NOT do that any more: the cloud is now drawn
+        # back together by the reassembly spring, and teleporting every ember
+        # home here would throw that animation away. The fist is only a
+        # fallback now, for when there is nothing left to animate - i.e. the
+        # embers have fully cooled and the state is "settled".
         if g == "fist":
-            if (self.state != GameState.IDLE
-                    and hand_state.fist_progress >= 1.0):
+            if self.state != GameState.IDLE and self.particles.is_settled:
                 self.reset_ball()
             return
 
         # An OPEN PALM detonates immediately - there is no charging step.
         if g == "open":
             if (self.state == GameState.IDLE
-                    and self.particles.state == "ball"):
+                    and self.particles.state == "ball"
+                    and float(hand_state.openness) >= self.EXPLODE_OPENNESS):
                 self._trigger_explosion(hand_state)
             return
 
@@ -450,7 +503,8 @@ class ParticleExplosionApp:
             "center": (cx, cy),
             "radius": 10.0,
             "alpha": 1.0,
-            "color": (1.0, 0.55, 0.15),
+            # Cyberpunk cyan, matching the particle palette.
+            "color": (0.25, 0.72, 1.0),
         }
 
         self.state = GameState.EXPLODED
@@ -476,21 +530,27 @@ class ParticleExplosionApp:
         Note: pygame cannot blit onto an OPENGL surface, so this returns an
         RGBA surface which renderer._draw_hud() uploads and draws itself.
         """
+        bar_w = 22
+        openness = (float(hand_state.openness) if hand_state.hand_present
+                    else 1.0)
+        filled = int(round(openness * bar_w))
+
         lines = [
             f"FPS: {self.fps_smooth:5.1f}",
             f"State: {self.state}",
-            f"Gesture: {hand_state.gesture}"
-            + (f"  re-arm={hand_state.fist_progress*100:3.0f}%"
-               if hand_state.gesture == "fist" else ""),
+            f"Gesture: {hand_state.gesture}",
+            f"Palm open: {openness * 100:3.0f}%  "
+            f"[{'#' * filled}{'.' * (bar_w - filled)}]",
             f"Particles: {len(self.particles.positions)}",
             f"Hand tracking: {'on' if self.tracking_ok else 'off'}",
             "[SPACE] explode  [R] reset  [F1] HUD  [S] screenshot  [Q] quit",
         ]
-        hint = ""
         if self.state == GameState.IDLE:
-            hint = "Open your palm to detonate  (or press SPACE)"
+            hint = "Open your palm to detonate, then close it to gather"
         elif self.state in (GameState.EXPLODED, GameState.COOLING):
-            hint = "BOOM! Close your fist to rebuild the ball"
+            hint = "Close your hand - the cloud follows your fingers"
+        else:
+            hint = ""
         if hint:
             lines.append("")
 
@@ -505,9 +565,13 @@ class ParticleExplosionApp:
         """Render HUD text into a tight RGBA surface."""
         pad = 8
         line_h = 18
-        rendered = [self.font.render(s, True, (255, 255, 255)) for s in lines]
+        # Cyberpunk blue HUD so it reads as part of the scene rather than a
+        # pasted-on white overlay.
+        main_col = (150, 225, 255)
+        hint_col = (90, 200, 255)
+        rendered = [self.font.render(s, True, main_col) for s in lines]
         widths = [s.get_width() for s in rendered]
-        hint_surf = self.font.render(hint, True, (255, 220, 100)) if hint else None
+        hint_surf = self.font.render(hint, True, hint_col) if hint else None
 
         w = (max(widths) if widths else 0) + pad * 2
         h = len(lines) * line_h + pad * 2
